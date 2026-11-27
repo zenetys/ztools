@@ -9,7 +9,7 @@ set -o pipefail
 set -f
 PROGNAME=${0##*/}
 SUFFIX="(tar\\.gz|tgz|tar\\.xz|tar\\.bz2|tbz|zip|(src\\.)?rpm)"
-CACHEDIR=${CACHEDIR:-/tmp/$PROGNAME}
+CACHEDIR=${CACHEDIR:-$HOME/.cache/$PROGNAME}
 
 curlopts=( --connect-timeout 10 -fLs --netrc-optional )
 
