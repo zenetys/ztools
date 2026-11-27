@@ -1,0 +1,588 @@
+#!/bin/bash
+
+PROGNAME=${0##*/}
+export LC_ALL=C
+set -o pipefail
+set -f
+
+declare -r CHECK_UPDATES_DEF=check-updates.def
+declare -r DEFAULT_MAIN_TAG=BUG/MAJOR
+declare -r DEFAULT_SUB_TAG=MINOR
+SCRIPT_DIR=$(dirname -- "$(realpath -- "$0")")
+
+CONFIG=
+REPO_DIR=
+BATCH=
+DRY_RUN=
+declare -a OPT_BRANCHES=()
+declare -A TAG_OVERRIDES=()
+
+# Configuration variables, may be set in the configuration file
+declare -a GIT_BRANCHES=()
+MAIN_COMPONENT=
+SPEC_FILE=
+
+TMP_SPEC=
+TMP_DEF=
+ORIG_REF=
+ORIG_DETACHED=
+NO_RESTORE=
+CUR_SPEC=
+
+function exit_usage() {
+    local status=${1:-0}
+    [[ $status != 0 ]] && exec >&2
+    echo "\
+Usage: $PROGNAME [OPTION...]
+Commit version updates reported by check-updates in a rpm-* git repository
+
+For each git branch, run check-updates, update the spec file and
+$CHECK_UPDATES_DEF, then commit all updates of the branch at once.
+An update of the main component (first entry of $CHECK_UPDATES_DEF)
+resets the RPM release to 1, other updates increment it.
+
+Available options:
+    -C, --directory     DIR     Target rpm-* git repository (default: .)
+    -c, --config        FILE    Configuration file
+                                (default: git-updates.def in the repository)
+    -b, --branch        NAME    Branch to process, may be repeated
+                                (default: GIT_BRANCHES, else current branch)
+    -t, --tag           VER:TAG Commit tag to use for an update to version VER,
+                                may be repeated, eg: -t 3.4.9:BUG/MEDIUM
+    -B, --batch                 Never ask, use $DEFAULT_MAIN_TAG when the commit
+                                tag of the main component cannot be guessed
+    -n, --dry-run               Show changes and commit messages, do not commit
+    -h, --help                  Display this help
+
+Configuration file (bash, sourced once from the repository root, before
+switching to the branches to process):
+    GIT_BRANCHES=( ... )        Branches to process
+    MAIN_COMPONENT=PATTERN      Main component name (glob), default: first
+                                entry of $CHECK_UPDATES_DEF
+    SPEC_FILE=PATH              Spec file, default: the only SPECS/*.spec
+
+Optional hooks, called on each branch for each component to update, main
+component first, from the repository root. They run in the shell of this
+script, with set -f, so use local variables. NAME_<component> takes
+precedence over NAME, where <component> is the component name with
+non-alphanumerics replaced by _:
+    replace_version SPEC COMPONENT CURRENT TARGET
+        Update the version of COMPONENT in the SPEC file, return non-zero
+        on error. SPEC is a temporary copy, the repository is written only
+        when all components succeed. Default: default_replace_version,
+        replaces CURRENT by TARGET on the only Version:, %define or %global
+        line holding it.
+    guess_commit_tag CURRENT TARGET COMPONENT
+        Set REPLY to the commit tag, (BUG/)MINOR|MEDIUM|MAJOR|CRITICAL.
+        Not called when -t gives the tag for TARGET. An empty REPLY, or a
+        non-zero status with a warning, means use the default tag:
+        $DEFAULT_SUB_TAG for other components, ask or $DEFAULT_MAIN_TAG for
+        the main component. The commit uses the most severe tag of all
+        updated components.
+
+Helpers available to hooks:
+    default_replace_version SPEC COMPONENT CURRENT TARGET
+    spec_set_define SPEC NAME VALUE [EXPECTED_CURRENT_VALUE]
+    worst_commit_tag TAG...     Set REPLY to the most severe tag
+    info MESSAGE, warn MESSAGE, error MESSAGE"
+    exit "$status"
+}
+
+function fatal() { echo "$PROGNAME: FATAL: $*" >&2; exit 2; }
+function error() { echo "$PROGNAME: ERROR: $*" >&2; }
+function warn() { echo "$PROGNAME: WARNING: $*" >&2; }
+function info() { echo "$PROGNAME: INFO: $*"; }
+
+function on_exit() {
+    if [[ -n $ORIG_REF && -z $NO_RESTORE ]]; then
+        if [[ -n $ORIG_DETACHED ]]; then
+            git switch -q --detach "$ORIG_REF" ||
+                error "Failed to restore detached HEAD $ORIG_REF"
+        elif [[ $(git symbolic-ref -q --short HEAD) != "$ORIG_REF" ]]; then
+            git switch -q "$ORIG_REF" ||
+                error "Failed to switch back to branch $ORIG_REF"
+        fi
+    fi
+    [[ -f $TMP_SPEC ]] && rm -f -- "$TMP_SPEC"
+    [[ -f $TMP_DEF ]] && rm -f -- "$TMP_DEF"
+}
+
+# Set REPLY to STRING with ERE special characters escaped
+function re_escape() {
+    local s=$1 out= c i
+    for (( i = 0; i < ${#s}; i++ )); do
+        c=${s:i:1}
+        case "$c" in
+            '.'|'['|']'|'\'|'^'|'$'|'*'|'+'|'?'|'{'|'}'|'|'|'('|')')
+                out+="\\$c" ;;
+            *) out+=$c ;;
+        esac
+    done
+    REPLY=$out
+}
+
+# Set REPLY to the most severe of the given tags, return non-zero if one
+# tag is invalid or if no tag is given. BUG/ is kept when one of the tags
+# at the highest level has it.
+function worst_commit_tag() {
+    local tag level bug= best_level= best_rank=0 rank
+    for tag in "$@"; do
+        [[ $tag =~ ^(BUG/)?(MINOR|MEDIUM|MAJOR|CRITICAL)$ ]] || return 1
+        level=${BASH_REMATCH[2]}
+        case "$level" in
+            MINOR) rank=1 ;;
+            MEDIUM) rank=2 ;;
+            MAJOR) rank=3 ;;
+            CRITICAL) rank=4 ;;
+        esac
+        if (( rank > best_rank )); then
+            best_rank=$rank
+            best_level=$level
+            bug=${BASH_REMATCH[1]}
+        elif (( rank == best_rank )) && [[ -n ${BASH_REMATCH[1]} ]]; then
+            bug=BUG/
+        fi
+    done
+    (( best_rank > 0 )) || return 1
+    REPLY=$bug$best_level
+}
+
+# Lines of the file being edited, see edit_unique_line
+declare -a EDIT_LINES=()
+declare -a EDIT_MATCH=()
+EDIT_INDEX=
+
+# edit_unique_line FILE REGEX
+# Load FILE in EDIT_LINES and find the only line matching REGEX. Its index
+# goes in EDIT_INDEX and its match groups in EDIT_MATCH. Return 1 if no
+# line matches, 2 if several lines match.
+function edit_unique_line() {
+    local file=$1 regex=$2 i
+    mapfile -t EDIT_LINES < "$file" || return 3
+    EDIT_INDEX=
+    for (( i = 0; i < ${#EDIT_LINES[@]}; i++ )); do
+        [[ ${EDIT_LINES[i]} =~ $regex ]] || continue
+        [[ -n $EDIT_INDEX ]] && return 2
+        EDIT_INDEX=$i
+        EDIT_MATCH=( "${BASH_REMATCH[@]}" )
+    done
+    [[ -n $EDIT_INDEX ]] || return 1
+}
+
+function edit_write() {
+    printf '%s\n' "${EDIT_LINES[@]}" > "$1"
+}
+
+# default_replace_version SPEC COMPONENT CURRENT TARGET
+function default_replace_version() {
+    local spec=$1 component=$2 current=$3 target=$4 b='[^[:alnum:]_.]'
+    local cur_re
+    re_escape "$current"
+    cur_re=$REPLY
+    edit_unique_line "$spec" "^((Version:|%define[[:space:]]|%global[[:space:]]).*$b)$cur_re($b.*)?$"
+    case $? in
+        0) ;;
+        1) error "$component: version $current not found in a Version:," \
+               "%define or %global line of $CUR_SPEC, a replace_version hook" \
+               "is needed"
+           return 1 ;;
+        2) error "$component: version $current found on several lines of" \
+               "$CUR_SPEC, a replace_version hook is needed"
+           return 1 ;;
+        *) error "$component: failed to read $CUR_SPEC"; return 1 ;;
+    esac
+    if [[ ${EDIT_MATCH[1]} =~ (^|$b)$cur_re($b|$) ]]; then
+        error "$component: version $current found several times on one" \
+            "line of $CUR_SPEC, a replace_version hook is needed"
+        return 1
+    fi
+    EDIT_LINES[EDIT_INDEX]=${EDIT_MATCH[1]}$target${EDIT_MATCH[3]}
+    edit_write "$spec"
+}
+
+# spec_set_define SPEC NAME VALUE [EXPECTED_CURRENT_VALUE]
+function spec_set_define() {
+    local spec=$1 name=$2 value=$3 expected=$4
+    re_escape "$name"
+    edit_unique_line "$spec" "^(%(define|global)[[:space:]]+$REPLY[[:space:]]+)([^[:space:]]+)([[:space:]]*)$"
+    case $? in
+        0) ;;
+        1) error "%define $name not found in $CUR_SPEC"; return 1 ;;
+        2) error "%define $name found several times in $CUR_SPEC"; return 1 ;;
+        *) error "Failed to read $CUR_SPEC"; return 1 ;;
+    esac
+    if (( $# > 3 )) && [[ ${EDIT_MATCH[3]} != "$expected" ]]; then
+        error "%define $name is ${EDIT_MATCH[3]} in $CUR_SPEC," \
+            "expected $expected"
+        return 1
+    fi
+    EDIT_LINES[EDIT_INDEX]=${EDIT_MATCH[1]}$value${EDIT_MATCH[4]}
+    edit_write "$spec"
+}
+
+# spec_bump_release SPEC reset|increment
+function spec_bump_release() {
+    local spec=$1 mode=$2 release
+    edit_unique_line "$spec" '^(Release:[[:space:]]*)([0-9]+)(.*)$'
+    case $? in
+        0) ;;
+        1) error "No Release: line starting with a number in $CUR_SPEC"
+           return 1 ;;
+        2) error "Several Release: lines in $CUR_SPEC"; return 1 ;;
+        *) error "Failed to read $CUR_SPEC"; return 1 ;;
+    esac
+    if [[ $mode == reset ]]; then
+        release=1
+    else
+        release=$(( 10#${EDIT_MATCH[2]} + 1 ))
+    fi
+    EDIT_LINES[EDIT_INDEX]=${EDIT_MATCH[1]}$release${EDIT_MATCH[3]}
+    edit_write "$spec"
+}
+
+# def_set_version DEF COMPONENT CURRENT TARGET
+function def_set_version() {
+    local def=$1 component=$2 current=$3 target=$4 c_re v_re
+    re_escape "$component"
+    c_re=$REPLY
+    re_escape "$current"
+    v_re=$REPLY
+    edit_unique_line "$def" "^($c_re[[:space:]]+)$v_re([[:space:]].*)?$"
+    case $? in
+        0) ;;
+        1) error "$component $current not found in $CHECK_UPDATES_DEF"
+           return 1 ;;
+        2) error "$component $current found several times in" \
+               "$CHECK_UPDATES_DEF"
+           return 1 ;;
+        *) error "Failed to read $CHECK_UPDATES_DEF"; return 1 ;;
+    esac
+    EDIT_LINES[EDIT_INDEX]=${EDIT_MATCH[1]}$target${EDIT_MATCH[2]}
+    edit_write "$def"
+}
+
+# Set REPLY to the hook function to call for NAME and COMPONENT
+function find_hook() {
+    local name=$1 component=$2
+    if declare -F "${name}_${component//[^[:alnum:]_]/_}" >/dev/null; then
+        REPLY=${name}_${component//[^[:alnum:]_]/_}
+    elif declare -F "$name" >/dev/null; then
+        REPLY=$name
+    else
+        return 1
+    fi
+}
+
+# Set REPLY to the component name to use in commit messages,
+# eg: haproxy-3.4 -> haproxy, coreruleset-lts-v4.25.x -> coreruleset-lts
+function component_label() {
+    REPLY=${1%%-[0-9]*}
+    REPLY=${REPLY%%-v[0-9]*}
+}
+
+# Ask the commit tag on the terminal, set REPLY
+function ask_commit_tag() {
+    local what=$1 answer
+    if [[ -z $BATCH ]] && { : < /dev/tty; } 2>/dev/null; then
+        while read -r -p "$PROGNAME: Commit tag for $what [$DEFAULT_MAIN_TAG]: " \
+                answer < /dev/tty; do
+            [[ -n $answer ]] || answer=$DEFAULT_MAIN_TAG
+            worst_commit_tag "$answer" && return 0
+            echo "$PROGNAME: Invalid tag, expected" \
+                "(BUG/)MINOR|MEDIUM|MAJOR|CRITICAL" >&2
+        done
+        echo >&2
+    elif [[ -z $BATCH ]]; then
+        warn "No terminal to ask the commit tag"
+    fi
+    REPLY=$DEFAULT_MAIN_TAG
+}
+
+# guess_tag BRANCH COMPONENT CURRENT TARGET IS_MAIN, set REPLY
+function guess_tag() {
+    local branch=$1 component=$2 current=$3 target=$4 is_main=$5 hook
+    local what="$component $current -> $target"
+
+    if [[ -n ${TAG_OVERRIDES[$target]} ]]; then
+        REPLY=${TAG_OVERRIDES[$target]}
+        info "[$branch] $what: commit tag $REPLY (from command line)"
+        return 0
+    fi
+    if find_hook guess_commit_tag "$component"; then
+        hook=$REPLY
+        REPLY=
+        if ! "$hook" "$current" "$target" "$component"; then
+            warn "[$branch] $what: $hook failed"
+            REPLY=
+        elif [[ -n $REPLY ]] && ! worst_commit_tag "$REPLY"; then
+            warn "[$branch] $what: $hook returned an invalid tag: $REPLY"
+            REPLY=
+        fi
+        if [[ -n $REPLY ]]; then
+            info "[$branch] $what: commit tag $REPLY (from $hook)"
+            return 0
+        fi
+    fi
+    if [[ -n $is_main ]]; then
+        warn "[$branch] $what: cannot guess the commit tag of the main component"
+        ask_commit_tag "[$branch] $what"
+        info "[$branch] $what: commit tag $REPLY"
+    else
+        REPLY=$DEFAULT_SUB_TAG
+    fi
+}
+
+function check_clean_worktree() {
+    local status
+    status=$(git status --porcelain --untracked-files=no) ||
+        fatal 'Failed to get git status'
+    [[ -z $status ]] ||
+        fatal 'The repository has uncommitted changes, commit or stash them first'
+}
+
+# Set REPLY to the spec file of the current branch
+function find_spec_file() {
+    local -a specs
+    if [[ -n $SPEC_FILE ]]; then
+        REPLY=$SPEC_FILE
+    else
+        mapfile -t specs < <(find SPECS -mindepth 1 -maxdepth 1 \
+            -name '*.spec' -type f 2>/dev/null)
+        if (( ${#specs[@]} != 1 )); then
+            error "Expected one SPECS/*.spec file, found ${#specs[@]}," \
+                "set SPEC_FILE in the configuration"
+            return 1
+        fi
+        REPLY=${specs[0]}
+    fi
+    [[ -f $REPLY ]] || { error "Spec file $REPLY not found"; return 1; }
+}
+
+# Set REPLY to the first component of check-updates.def
+function first_component() {
+    local base current method url
+    while read -r base current method url _; do
+        [[ $base == \#* || -z ${url%%# *} ]] && continue
+        REPLY=$base
+        return 0
+    done < "$CHECK_UPDATES_DEF"
+    return 1
+}
+
+# Process one branch, return 0 if up to date or updated, 1 on error
+function process_branch() {
+    local branch=$1 check_updates spec main line i is_main hook msg sep output
+    local -a comps=() currents=() targets=() tags=() order=() labels=()
+    local main_index=
+
+    git switch -q "$branch" ||
+        { error "[$branch] Failed to switch branch"; return 1; }
+
+    [[ -f $CHECK_UPDATES_DEF ]] ||
+        { error "[$branch] No $CHECK_UPDATES_DEF"; return 1; }
+    find_spec_file || return 1
+    spec=$REPLY
+    CUR_SPEC=$spec
+
+    if [[ -x ./check-updates ]]; then
+        check_updates=./check-updates
+    elif [[ -x $SCRIPT_DIR/check-updates ]]; then
+        check_updates=$SCRIPT_DIR/check-updates
+        info "[$branch] No ./check-updates, use $check_updates"
+    else
+        error "[$branch] No check-updates script found"
+        return 1
+    fi
+
+    info "[$branch] Run check-updates"
+    output=$("$check_updates" -F 2>&1)
+    if [[ $output =~ (^|$'\n')\[(ERROR|FATAL)\] ]]; then
+        # Show all lines but "# component (url)" and update reports,
+        # the cause of the error may be on a line without [ERROR]
+        while read -r line; do
+            [[ $line == '# '* || $line == '** '* ]] && continue
+            error "[$branch] check-updates: $line"
+        done <<< "$output"
+        error "[$branch] check-updates failed, abort branch"
+        return 1
+    fi
+    while read -r line; do
+        [[ $line =~ ^\*\*\ (.+)\ \((.+)\)\ need\ update\ to\ (.+)\ \*\*$ ]] ||
+            continue
+        comps+=( "${BASH_REMATCH[1]}" )
+        currents+=( "${BASH_REMATCH[2]}" )
+        targets+=( "${BASH_REMATCH[3]}" )
+    done <<< "$output"
+
+    if (( ${#comps[@]} == 0 )); then
+        info "[$branch] Up to date"
+        return 0
+    fi
+
+    # Main component first, then the order of check-updates.def
+    if [[ -z $MAIN_COMPONENT ]]; then
+        first_component ||
+            { error "[$branch] No component in $CHECK_UPDATES_DEF"; return 1; }
+        main=$REPLY
+    fi
+    for (( i = 0; i < ${#comps[@]}; i++ )); do
+        if [[ -z $main_index ]] &&
+           { [[ -n $MAIN_COMPONENT && ${comps[i]} == $MAIN_COMPONENT ]] ||
+             [[ -z $MAIN_COMPONENT && ${comps[i]} == "$main" ]]; }; then
+            main_index=$i
+            order=( "$i" "${order[@]}" )
+        else
+            order+=( "$i" )
+        fi
+    done
+
+    cat -- "$spec" > "$TMP_SPEC" &&
+        cat -- "$CHECK_UPDATES_DEF" > "$TMP_DEF" ||
+        { error "[$branch] Failed to copy files to temporary files"; return 1; }
+
+    for i in "${order[@]}"; do
+        is_main=
+        [[ $i == "$main_index" ]] && is_main=1
+        info "[$branch] ${comps[i]} ${currents[i]} -> ${targets[i]}" \
+            "(${is_main:+main }component)"
+        def_set_version "$TMP_DEF" "${comps[i]}" "${currents[i]}" \
+            "${targets[i]}" || { error "[$branch] Abort branch"; return 1; }
+        if find_hook replace_version "${comps[i]}"; then
+            hook=$REPLY
+        else
+            hook=default_replace_version
+        fi
+        "$hook" "$TMP_SPEC" "${comps[i]}" "${currents[i]}" "${targets[i]}" ||
+            { error "[$branch] ${comps[i]}: $hook failed, abort branch"; return 1; }
+    done
+
+    if [[ -n $main_index ]]; then
+        spec_bump_release "$TMP_SPEC" reset
+    else
+        spec_bump_release "$TMP_SPEC" increment
+    fi || { error "[$branch] Abort branch"; return 1; }
+
+    for i in "${order[@]}"; do
+        is_main=
+        [[ $i == "$main_index" ]] && is_main=1
+        guess_tag "$branch" "${comps[i]}" "${currents[i]}" "${targets[i]}" \
+            "$is_main"
+        tags+=( "$REPLY" )
+        component_label "${comps[i]}"
+        labels+=( "$REPLY ${targets[i]}" )
+    done
+    worst_commit_tag "${tags[@]}" ||
+        { error "[$branch] Invalid commit tags: ${tags[*]}"; return 1; }
+    msg="$REPLY: Update to "
+    sep=
+    for line in "${labels[@]}"; do
+        msg+="$sep$line"
+        sep=', '
+    done
+
+    if [[ -n $DRY_RUN ]]; then
+        info "[$branch] Dry run, changes not committed:"
+        diff -u --label "a/$CHECK_UPDATES_DEF" --label "b/$CHECK_UPDATES_DEF" \
+            "$CHECK_UPDATES_DEF" "$TMP_DEF"
+        diff -u --label "a/$spec" --label "b/$spec" "$spec" "$TMP_SPEC"
+        info "[$branch] Commit message: $msg"
+        return 0
+    fi
+
+    # From here the worktree gets modified, stop everything on failure
+    if ! cat -- "$TMP_DEF" > "$CHECK_UPDATES_DEF" ||
+       ! cat -- "$TMP_SPEC" > "$spec" ||
+       ! git add -- "$CHECK_UPDATES_DEF" "$spec" ||
+       ! git commit -q -m "$msg"; then
+        NO_RESTORE=1
+        fatal "[$branch] Failed to commit, changes left in the worktree of" \
+            "branch $branch"
+    fi
+    info "[$branch] Committed $(git rev-parse --short HEAD): $msg"
+}
+
+while (( $# > 0 )); do
+    case "$1" in
+        -C|--directory) REPO_DIR=$2; shift ;;
+        -c|--config) CONFIG=$2; shift ;;
+        -b|--branch) OPT_BRANCHES+=( "$2" ); shift ;;
+        -t|--tag)
+            [[ $2 == ?*:?* ]] || fatal "Invalid tag specification: $2"
+            worst_commit_tag "${2#*:}" || fatal "Invalid tag in: $2"
+            TAG_OVERRIDES[${2%%:*}]=${2#*:}
+            shift ;;
+        -B|--batch) BATCH=1 ;;
+        -n|--dry-run) DRY_RUN=1 ;;
+        -h|--help) exit_usage 0 ;;
+        *) exit_usage 1 ;;
+    esac
+    shift
+done
+
+if [[ -n $CONFIG ]]; then
+    [[ -f $CONFIG ]] || fatal "Configuration file $CONFIG not found"
+    CONFIG=$(realpath -- "$CONFIG") || fatal "Failed to resolve $CONFIG"
+fi
+if [[ -n $REPO_DIR ]]; then
+    cd -- "$REPO_DIR" || fatal "Failed to cd into $REPO_DIR"
+fi
+top=$(git rev-parse --show-toplevel) || fatal 'Not in a git repository'
+cd -- "$top" || fatal "Failed to cd into $top"
+
+if [[ -z $CONFIG && -f git-updates.def ]]; then
+    CONFIG=$PWD/git-updates.def
+fi
+if [[ -n $CONFIG ]]; then
+    info "Load configuration $CONFIG"
+    source "$CONFIG" || fatal "Failed to load $CONFIG"
+fi
+
+if (( ${#OPT_BRANCHES[@]} > 0 )); then
+    branches=( "${OPT_BRANCHES[@]}" )
+elif (( ${#GIT_BRANCHES[@]} > 0 )); then
+    branches=( "${GIT_BRANCHES[@]}" )
+else
+    current=$(git symbolic-ref -q --short HEAD) ||
+        fatal 'Detached HEAD, give a branch with -b'
+    branches=( "$current" )
+fi
+
+check_clean_worktree
+if ORIG_REF=$(git symbolic-ref -q --short HEAD); then
+    ORIG_DETACHED=
+else
+    ORIG_REF=$(git rev-parse HEAD) || fatal 'Failed to get HEAD'
+    ORIG_DETACHED=1
+fi
+readonly ORIG_REF ORIG_DETACHED
+trap on_exit EXIT
+TMP_SPEC=$(mktemp "${TMPDIR:-/tmp}/$PROGNAME.spec.XXXXXX") &&
+    TMP_DEF=$(mktemp "${TMPDIR:-/tmp}/$PROGNAME.def.XXXXXX") ||
+    fatal 'Failed to create temporary files'
+# Hooks run in this shell, prevent them from changing what on_exit removes
+readonly TMP_SPEC TMP_DEF
+
+# A shell error in a hook, like an assignment to a readonly variable, aborts
+# the whole top-level command and bash goes on with the next one. Keep the
+# loop and the status update in one command so that status stays 2 then.
+status=2
+declare -a failed=()
+{
+    loop_status=0
+    for branch in "${branches[@]}"; do
+        check_clean_worktree
+        if ! process_branch "$branch"; then
+            loop_status=1
+            failed+=( "$branch" )
+        fi
+    done
+    status=$loop_status
+}
+
+if (( status == 2 )); then
+    error "Aborted by a shell error, see above, nothing was written for" \
+        "the branch being processed"
+elif (( ${#failed[@]} > 0 )); then
+    error "Failed branches: ${failed[*]}"
+fi
+exit "$status"
